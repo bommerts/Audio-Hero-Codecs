@@ -1,13 +1,17 @@
 # Audio Hero Codecs
 
 Audio decoders, an MP3 encoder, a sample rate converter and a mix to stereo
-in plain C, written from the published standards with no dependencies beyond
-the C standard library. They were built for the Audio Hero Companion, which
+in Rust, with no dependencies beyond the Rust standard library. The codecs
+were built for the Audio Hero Companion, which
 streams music to network audio devices, and are published here for anyone to
 use. [EXCEPTIONS.md](EXCEPTIONS.md) lists the formats with no published
 standard to follow, and the one (Opus) whose standard is code.
 
-| Format | Decode | Encode | Header |
+[Build with Cargo](#building) or [use the Rust API](#using-it). The Rust
+library also exports the functions in the original C headers. The code in
+`src/` and `tools/` is kept for comparison. Cargo compiles only Rust.
+
+| Format | Decode | Encode | C header |
 | --- | --- | --- | --- |
 | MP3 (MPEG-1/2/2.5 Layer III) | yes | yes | `ahmp3.h` |
 | MPEG Layers I and II (.mp1, .mp2) | yes | | `ahmp3.h` |
@@ -188,8 +192,11 @@ to the old name still work.
 
 ## How it is checked
 
-`tests/` runs about 9,500 checks. With `ffmpeg` on the PATH it also uses
-ffmpeg as an independent reference:
+Rust unit tests cover reading, seeking, short sequential reads, gapless
+encoding, conversion, and command line behavior. The original C test
+harness calls the Rust library through its public and internal interfaces.
+With `ffmpeg` on the PATH it runs about 9,500 checks, including independent
+comparisons against ffmpeg.
 
 - **Every code of every table.** Each Huffman code of MP3 and of AAC is
   written into a frame and decoded by both decoders; the output must match.
@@ -420,7 +427,7 @@ comes from the same simple generator and starting value that ffmpeg uses, so
 that the two can be compared sample for sample. The standard leaves the
 generator open.
 
-## Quality and speed
+## Quality and speed of the original C implementation
 
 On mixed test material at 128 kbps, the encoder's signal-to-noise ratio is
 within a few tenths of a dB of LAME's at the same bit rate, and above it at
@@ -445,6 +452,36 @@ On one core of a desktop PC:
 | Sample rate conversion, 48 to 44.1 kHz stereo | 500 |
 
 ## Using it
+
+Use `Reader::open` with a file or an in-memory cursor. For Ogg radio,
+`Reader::stream` works with any `Read` source. Each read returns a frame
+count per channel. Samples are interleaved floats.
+
+```rust
+use ahcodecs::{Reader, Settings, encode};
+use std::fs::File;
+use std::io::{self, BufWriter};
+
+fn convert() -> io::Result<()> {
+    let mut audio = Reader::open(File::open("input.flac")?)?;
+    let output = BufWriter::new(File::create("output.mp3")?);
+    encode(&mut audio, output, Settings::default())
+}
+```
+
+`decode(&mut audio, output, false)` writes PCM WAV. Pass `true` for
+little-endian float samples. Conversion uses blocks of up to 4,096 frames.
+The output must support seeking for WAV sizes and gapless MP3 headers.
+The CLI writes to a temporary file alongside the destination and replaces
+the destination only after a successful conversion.
+
+### Low-level API
+
+The `raw` module contains the frame codecs, resampler, mixer and reader
+entry points. This is a direct port of the original algorithms and tables.
+It uses unsafe Rust and raw pointers internally. The headers below document
+buffer sizes and which functions own each allocation. Rust callers can use
+`Reader`, `encode` and `decode` without handling pointers.
 
 Every decoder is fed the same way: hand it whatever bytes you have, it tells
 you how many it used and gives you the samples of at most one frame, and you
@@ -599,32 +636,32 @@ rate when MP3 has no such rate or `--rate` asks for one.
 
 ## Building
 
-CMake and a C17 compiler. Built and tested with Visual Studio on Windows;
-the code is portable C but has not yet been built on Linux or macOS.
+Use a current stable Rust toolchain. There are no third-party crates.
 
 ```powershell
-.\test.ps1          # build and run the tests
-.\test.ps1 -Asan    # the same under AddressSanitizer
+cargo build --release --bin ahmp3
+cargo build --release --lib
+cargo test --lib --bins
 ```
 
-The library target is `ahcodecs`. Each decoder stands alone, so you can also
-take just the files you need:
+The Windows command line tool is `target/release/ahmp3.exe`. The library
+build produces a Rust library and a static library (`ahcodecs.lib` on MSVC).
+CMake exposes that static library as `ahcodecs`. Its `ahmp3_tool` target
+invokes Cargo and shares the same executable path.
 
-| For | Files in `src/` |
-| --- | --- |
-| MP3 and Layers I/II decoding | `ahmp3_decode.c`, `ahmp3_layer12.c`, `ahmp3_tables.c`, `ahmp3_huff.c` |
-| MP3 encoding | `ahmp3_encode.c`, `ahmp3_bitstream.c`, `ahmp3_tables.c`, `ahmp3_huff.c` |
-| FLAC | `ahflac.c` |
-| AAC | `ahaac_decode.c`, `ahaac_tables.c` |
-| Apple Lossless | `ahalac.c` |
-| Vorbis | `ahvorbis.c` |
-| Opus | `ahopus.c`, `ahopus_silk.c`, `ahopus_celt.c`, `ahopus_tables.c` |
-| M4A | `ahm4a.c` |
-| Ogg | `ahogg.c` |
-| WAV | `ahwav.c` |
-| The reader | `ahreader.c` and all of the decoders |
-| Sample rate conversion | `ahresample.c` |
-| Mixing to stereo | `ahmix.c` |
+On Windows, the full compatibility tests also need CMake, Visual Studio
+with C17 support and ffmpeg on the PATH. They build only the library and
+test programs. Successful runs clear the generated test audio.
+
+```powershell
+.\test.ps1
+rustup run nightly pwsh -File .\test.ps1 -Asan
+```
+
+The sanitizer pass needs the MSVC AddressSanitizer runtime and a Rust
+compiler supporting `-Zsanitizer=address`. For comparisons, configure a
+separate CMake build with `-DAHCODECS_C_REFERENCE=ON` to use the original C
+sources. The Rust build does not link those sources.
 
 ## Not done
 
@@ -654,7 +691,9 @@ take just the files you need:
 
 ## License
 
-MIT, see [LICENSE](LICENSE), except the Opus files (`src/ahopus.c`,
+MIT, see [LICENSE](LICENSE), except the Opus files (`rust/ahopus.rs`,
+`rust/ahopus_silk.rs`, `rust/ahopus_celt.rs`, `rust/ahopus_internal_types.rs`,
+`rust/ahopus_tables.rs` and their C counterparts `src/ahopus.c`,
 `src/ahopus_silk.c`, `src/ahopus_celt.c`, `src/ahopus_internal.h` and
 `src/ahopus_tables.c`): they follow the reference decoder in RFC 6716 step
 by step, and their tables are copied from it, so they are under that code's
